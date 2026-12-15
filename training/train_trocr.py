@@ -102,6 +102,8 @@ def main():
     ap.add_argument("--out", default="../models/trocr-khatt")
     ap.add_argument("--val_limit", type=int, default=400)
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--max_minutes", type=float, default=0, help="stop training after this many minutes (0 = no limit)")
+    ap.add_argument("--test_beams", type=int, default=4)
     ap.add_argument("--train_encoder_layers", type=int, default=-1,
                     help="-1 = auto (all on GPUs >= 12 GB, last 2 on smaller GPUs); 0 = freeze encoder")
     args = ap.parse_args()
@@ -158,6 +160,7 @@ def main():
     sched = get_cosine_schedule_with_warmup(opt, int(0.05 * steps), steps)
 
     best, history = z_cer, [{"epoch": 0, "val_cer": z_cer, "val_wer": z_wer}]
+    t_start, out_of_time = time.time(), False
     model.save_pretrained(out); proc.save_pretrained(out)
     for ep in range(1, args.epochs + 1):
         model.train(); t1, tl, n = time.time(), 0.0, 0
@@ -169,6 +172,10 @@ def main():
             if step % args.accum == 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
+            if args.max_minutes and (time.time() - t_start) / 60 > args.max_minutes:
+                print(f"  time budget reached at ep {ep} step {step}/{len(tr_dl)}", flush=True)
+                out_of_time = True
+                break
             if step % 500 == 0 or (ep == 1 and step == 20):
                 mem = torch.cuda.memory_reserved() / 2**30 if device.type == "cuda" else 0
                 print(f"  ep {ep} step {step}/{len(tr_dl)} loss {tl/n:.3f} VRAM {mem:.2f} GB "
@@ -184,11 +191,14 @@ def main():
             model.save_pretrained(out); proc.save_pretrained(out)
             print("  saved best", flush=True)
         (out / "history.json").write_text(json.dumps(history, indent=1), encoding="utf-8")
+        if out_of_time:
+            break
 
     model = VisionEncoderDecoderModel.from_pretrained(out).to(device)
-    t_cer, t_wer, pairs = evaluate(model, proc, te_dl, device, dtype, beams=4)
-    res = {"model": f"TrOCR fine-tuned from {args.base}", "zero_shot_val_cer": z_cer, "best_val_cer": best,
-           "test_cer": t_cer, "test_wer": t_wer}
+    t_cer, t_wer, pairs = evaluate(model, proc, te_dl, device, dtype, beams=args.test_beams)
+    res = {"model": f"TrOCR fine-tuned from {args.base}", "zero_shot_val_cer": z_cer, "zero_shot_val_wer": z_wer,
+           "best_val_cer": best, "test_cer": t_cer, "test_wer": t_wer, "test_beams": args.test_beams,
+           "train_minutes": round((time.time() - t_start) / 60, 1), "history": history}
     print("TEST", res, flush=True)
     (out / "results.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
     (out / "test_samples.txt").write_text("\n".join(f"REF: {r}\nHYP: {h}\n" for r, h in pairs[:40]), encoding="utf-8")

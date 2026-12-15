@@ -139,6 +139,7 @@ def main():
     ap.add_argument("--patience", type=int, default=12)
     ap.add_argument("--out", default="../models/crnn")
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--max_minutes", type=float, default=0, help="stop after this many minutes (0 = no limit)")
     args = ap.parse_args()
 
     torch.manual_seed(0); random.seed(0); np.random.seed(0)
@@ -173,6 +174,7 @@ def main():
     scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
 
     best, bad, history = 1e9, 0, []
+    t_start = time.time()
     for ep in range(1, args.epochs + 1):
         model.train(); tl, n, t1 = 0.0, 0, time.time()
         for x, tg, tl_, _ in tr_dl:
@@ -203,11 +205,15 @@ def main():
                 print("early stop", flush=True)
                 break
         (out / "history.json").write_text(json.dumps(history, indent=1), encoding="utf-8")
+        if args.max_minutes and (time.time() - t_start) / 60 > args.max_minutes:
+            print("time budget reached", flush=True)
+            break
 
     ck = torch.load(out / "best.pt", map_location=device)
     model.load_state_dict(ck["model"])
     t_cer, t_wer, pairs = evaluate(model, te_dl, itos, device)
     res = {"model": "CRNN-CTC (from scratch)", "test_cer": t_cer, "test_wer": t_wer, "best_val_cer": best,
+           "epochs": len(history), "train_minutes": round((time.time() - t_start) / 60, 1), "history": history,
            "params_M": round(sum(p.numel() for p in model.parameters()) / 1e6, 1)}
     print("TEST", res, flush=True)
     (out / "results.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
