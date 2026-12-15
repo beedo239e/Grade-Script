@@ -139,6 +139,8 @@ class HandwritingRecognizer:
 
     @property
     def _loaded(self) -> bool:  # kept for /api/health compatibility
+        if _env("GRADESCRIPT_OCR_ENGINE", "local").lower() == "gemini" and os.environ.get("GEMINI_API_KEY"):
+            return True
         return bool(self.engines)
 
     def _get(self, lang: str):
@@ -191,6 +193,17 @@ class HandwritingRecognizer:
             gray = np.array(Image.open(image_path).convert("L"))
             if gray.std() < 5.0:
                 return {"text": "[Blank or empty answer region]", "confidence": 1.0, "lines": [], "status": "blank"}
+
+            if _env("GRADESCRIPT_OCR_ENGINE", "local").lower() == "gemini":
+                from app.services.llm import gemini
+                if gemini.enabled():
+                    hint = {"ar": "Arabic", "en": "English"}.get(self.mode, "Arabic and/or English")
+                    text = gemini.read_handwriting(image_path, hint)
+                    if text is not None:
+                        blank = text.startswith("[Blank")
+                        return {"text": text, "confidence": 1.0 if blank else 0.9, "status": "blank" if blank else "ok",
+                                "lines": [{"text": text, "confidence": 0.9, "language": self.mode, "engine": "gemini"}],
+                                "engine": f"gemini:{gemini.model_name()}"}
 
             line_imgs = segment_lines(gray)
             if not any(self._get(lang) for lang in self._langs()):

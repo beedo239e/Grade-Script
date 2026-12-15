@@ -120,7 +120,8 @@ class GradingEngine:
         rubric_criteria: str = "",
         alternative_answers_str: str = "",
         negative_marking: float = 0.0,
-        question_type: str = "subjective"
+        question_type: str = "subjective",
+        question_text: str = ""
     ) -> Dict[str, Any]:
         """
         Evaluates answer using multi-factor transparent criteria:
@@ -132,6 +133,15 @@ class GradingEngine:
         6. Rubric-based partial-credit allocation if structured criteria configured
         7. Optional negative marking penalty for incorrect/unanswered questions
         """
+        # Optional LLM grader (GRADESCRIPT_GRADER=gemini + GEMINI_API_KEY); local engine is the fallback.
+        if os.environ.get("GRADESCRIPT_GRADER", "local").lower() == "gemini" and question_type.lower() != "mcq":
+            from app.services.llm import gemini
+            if gemini.enabled() and (student_text or "").strip() and "[blank" not in (student_text or "").lower():
+                res = gemini.grade(question_text, reference_text, student_text, max_marks, rubric_criteria,
+                                   essential_keywords_str, alternative_answers_str)
+                if res is not None:
+                    return res
+
         student_text = self._latinize_mcq(student_text or "", question_type)
         reference_text = self._latinize_mcq(reference_text or "", question_type)
         raw_lower = (student_text or "").lower()

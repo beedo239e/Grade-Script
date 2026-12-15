@@ -57,6 +57,8 @@ def health_check():
         "ocr_mode": handwriting_service.mode,
         "ocr_engines": list(handwriting_service.engines.keys()),
         "ocr_errors": handwriting_service.errors,
+        "ocr_engine": os.environ.get("GRADESCRIPT_OCR_ENGINE", "local"),
+        "grader": os.environ.get("GRADESCRIPT_GRADER", "local"),
     }
 
 
