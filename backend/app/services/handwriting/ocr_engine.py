@@ -92,6 +92,14 @@ class _TrOCR:
         self.model = VisionEncoderDecoderModel.from_pretrained(model_id).to(device).eval()
         self.device = device
         self.model_id = model_id
+        # Models fine-tuned on the KHATT HF mirror learn its reversed (visual-order) labels;
+        # such a model ships gradescript.json {"reverse_output": true} and we restore logical order.
+        self.reverse_output = False
+        meta = os.path.join(model_id, "gradescript.json")
+        if os.path.isfile(meta):
+            import json
+            with open(meta, encoding="utf-8") as f:
+                self.reverse_output = bool(json.load(f).get("reverse_output"))
 
     @torch.no_grad()
     def recognize(self, gray: np.ndarray) -> tuple[str, float]:
@@ -100,6 +108,8 @@ class _TrOCR:
         out = self.model.generate(pix, max_new_tokens=128, num_beams=4, early_stopping=True,
                                   output_scores=True, return_dict_in_generate=True)
         text = self.processor.batch_decode(out.sequences, skip_special_tokens=True)[0].strip()
+        if self.reverse_output:
+            text = text[::-1].strip()
         try:
             scores = self.model.compute_transition_scores(out.sequences, out.scores, out.beam_indices,
                                                           normalize_logits=False)

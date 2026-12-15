@@ -59,6 +59,8 @@ def main():
     data = load_khatt()
     lines = pick_lines(data)
     (q1, t1), (q2, t2), (q3, t3), (w1, _), (w2, _), (w3, _) = lines
+    # The KHATT HF mirror stores each line's characters in reverse (visual) order: restore reading order.
+    t1, t2, t3 = (t[::-1].strip() for t in (t1, t2, t3))
 
     key = []
     for n, t in enumerate((t1, t2, t3), 1):
