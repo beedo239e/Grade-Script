@@ -1,9 +1,16 @@
 import axios from 'axios';
-import type { Exam, DashboardStats, SubmissionDetail, AnswerKeyParseResponse } from '../types';
+import type { Exam, DashboardStats, SubmissionDetail, AnswerKeyParseResponse, ExamStatistics } from '../types';
 
 const API_BASE = '/api';
 
 export const api = {
+  getExamStats: async (examId: number): Promise<ExamStatistics> => {
+    const res = await axios.get(`${API_BASE}/exams/${examId}/stats`);
+    return res.data;
+  },
+
+  gradesExcelUrl: (examId: number): string => `${API_BASE}/exams/${examId}/grades.xlsx`,
+
   getDashboard: async (): Promise<DashboardStats> => {
     const res = await axios.get(`${API_BASE}/dashboard`);
     return res.data;

@@ -5,3 +5,19 @@
     @apply bg-slate-50 text-slate-900 antialiased font-sans;
   }
 }
+
+/* Arabic + English: each text block takes its direction from its own content */
+:root {
+  --font-sans: ui-sans-serif, system-ui, "Segoe UI", Tahoma, "Noto Naskh Arabic", "Noto Sans Arabic", Arial, sans-serif;
+}
+textarea,
+input[type="text"],
+input:not([type]),
+p,
+li,
+td,
+blockquote,
+pre {
+  unicode-bidi: plaintext;
+  text-align: start;
+}

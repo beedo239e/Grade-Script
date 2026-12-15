@@ -101,17 +101,25 @@ export const Dashboard: React.FC<DashboardProps> = ({ stats, onNavigate }) => {
               stats.recent_exams.map((exam) => (
                 <div key={exam.id} className="py-3 flex items-center justify-between hover:bg-slate-50 px-2 rounded-lg transition">
                   <div>
-                    <h4 className="font-semibold text-slate-800 text-sm">{exam.title}</h4>
+                    <h4 className="font-semibold text-slate-800 text-sm" dir="auto">{exam.title}</h4>
                     <p className="text-xs text-slate-500">
                       {exam.subject} • {exam.class_or_batch} • {exam.total_max_marks} marks
                     </p>
                   </div>
-                  <button
-                    onClick={() => onNavigate('upload', exam.id)}
-                    className="px-3 py-1.5 text-xs font-medium bg-blue-50 text-blue-700 rounded-md hover:bg-blue-100 flex items-center gap-1"
-                  >
-                    Upload <ArrowRight className="w-3 h-3" />
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => onNavigate('stats', exam.id)}
+                      className="px-3 py-1.5 text-xs font-medium bg-emerald-50 text-emerald-700 rounded-md hover:bg-emerald-100"
+                    >
+                      Results
+                    </button>
+                    <button
+                      onClick={() => onNavigate('upload', exam.id)}
+                      className="px-3 py-1.5 text-xs font-medium bg-blue-50 text-blue-700 rounded-md hover:bg-blue-100 flex items-center gap-1"
+                    >
+                      Upload <ArrowRight className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
               ))
             ) : (

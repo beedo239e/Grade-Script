@@ -633,3 +633,110 @@ def download_submission_report(sub_id: int, db: Session = Depends(get_db)):
         media_type="application/pdf",
         filename=report_pdf_name
     )
+
+
+# --- Class statistics & Excel export (for TAs / professors) ---
+def _exam_rows(exam):
+    questions = sorted(exam.questions, key=lambda q: q.question_number)
+    rows = []
+    for sub in sorted(exam.submissions, key=lambda s: str(s.student_roll_no)):
+        by_q = {e.question_id: e for e in sub.evaluations}
+        rows.append({
+            "roll_no": sub.student_roll_no,
+            "marks": {q.id: (by_q[q.id].approved_marks if q.id in by_q else 0.0) for q in questions},
+            "review": sum(1 for e in sub.evaluations if e.review_needed),
+            "total": round(sum((by_q[q.id].approved_marks if q.id in by_q else 0.0) for q in questions), 2),
+            "approved": bool(sub.is_approved),
+        })
+    return questions, rows
+
+
+@router.get("/exams/{exam_id}/stats")
+def exam_statistics(exam_id: int, db: Session = Depends(get_db)):
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found")
+    questions, rows = _exam_rows(exam)
+    totals = sorted(r["total"] for r in rows)
+    max_total = exam.total_max_marks or sum(q.max_marks for q in questions) or 1.0
+    n = len(totals)
+
+    buckets = [{"range": f"{lo}-{lo + 10}%", "count": 0} for lo in range(0, 100, 10)]
+    for t in totals:
+        buckets[min(9, int(100 * t / max_total) // 10)]["count"] += 1
+
+    per_q = []
+    for q in questions:
+        vals = [r["marks"][q.id] for r in rows]
+        avg = sum(vals) / n if n else 0.0
+        per_q.append({
+            "question_id": q.id,
+            "label": q.question_label or f"Q{q.question_number}",
+            "max_marks": q.max_marks,
+            "average": round(avg, 2),
+            "average_pct": round(100 * avg / q.max_marks, 1) if q.max_marks else 0.0,
+            "full_marks_count": sum(1 for v in vals if v >= q.max_marks),
+            "zero_count": sum(1 for v in vals if v <= 0),
+        })
+    hardest = min(per_q, key=lambda x: x["average_pct"]) if per_q and n else None
+
+    return {
+        "exam_id": exam.id,
+        "title": exam.title,
+        "submissions": n,
+        "max_total": max_total,
+        "mean": round(sum(totals) / n, 2) if n else 0.0,
+        "median": (totals[n // 2] if n % 2 else round((totals[n // 2 - 1] + totals[n // 2]) / 2, 2)) if n else 0.0,
+        "min": totals[0] if n else 0.0,
+        "max": totals[-1] if n else 0.0,
+        "pass_rate_pct": round(100 * sum(1 for t in totals if t >= 0.5 * max_total) / n, 1) if n else 0.0,
+        "needs_review": sum(r["review"] for r in rows),
+        "distribution": buckets,
+        "per_question": per_q,
+        "hardest_question": hardest,
+    }
+
+
+@router.get("/exams/{exam_id}/grades.xlsx")
+def export_exam_grades(exam_id: int, db: Session = Depends(get_db)):
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    exam = db.query(Exam).filter(Exam.id == exam_id).first()
+    if not exam:
+        raise HTTPException(status_code=404, detail="Exam not found")
+    questions, rows = _exam_rows(exam)
+    stats = exam_statistics(exam_id, db)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Grades"
+    head = ["Roll No."] + [f"{q.question_label or 'Q' + str(q.question_number)} (/{q.max_marks:g})" for q in questions] \
+        + [f"Total (/{stats['max_total']:g})", "%", "Items to review", "Approved"]
+    ws.append(head)
+    for r in rows:
+        pct = round(100 * r["total"] / stats["max_total"], 1) if stats["max_total"] else 0
+        ws.append([r["roll_no"]] + [r["marks"][q.id] for q in questions] + [r["total"], pct, r["review"],
+                                                                             "Yes" if r["approved"] else "No"])
+    bold, fill = Font(bold=True, color="FFFFFF"), PatternFill("solid", fgColor="1F3A5F")
+    for c in ws[1]:
+        c.font, c.fill, c.alignment = bold, fill, Alignment(horizontal="center", wrap_text=True)
+    for i in range(1, len(head) + 1):
+        ws.column_dimensions[get_column_letter(i)].width = 14
+    ws.freeze_panes = "B2"
+
+    s2 = wb.create_sheet("Statistics")
+    for k in ["submissions", "mean", "median", "min", "max", "pass_rate_pct", "needs_review"]:
+        s2.append([k.replace("_", " ").title(), stats[k]])
+    s2.append([])
+    s2.append(["Question", "Max", "Average", "Average %", "Full marks", "Zero"])
+    for q in stats["per_question"]:
+        s2.append([q["label"], q["max_marks"], q["average"], q["average_pct"], q["full_marks_count"], q["zero_count"]])
+    s2.column_dimensions["A"].width = 18
+
+    path = os.path.join(REPORTS_DIR, f"Grades_exam_{exam.id}.xlsx")
+    wb.save(path)
+    safe_title = "".join(ch for ch in exam.title if ch.isalnum() or ch in " -_").strip() or f"exam_{exam.id}"
+    return FileResponse(path, filename=f"{safe_title} grades.xlsx",
+                        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

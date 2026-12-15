@@ -4,11 +4,12 @@ import { Dashboard } from './pages/Dashboard';
 import { CreateExam } from './pages/CreateExam';
 import { UploadSheet } from './pages/UploadSheet';
 import { EvaluationReview } from './pages/EvaluationReview';
+import { ExamStats } from './pages/ExamStats';
 import { api } from './services/api';
 import type { Exam, DashboardStats } from './types';
 
 export function App() {
-  const [currentView, setCurrentView] = useState<'dashboard' | 'create-exam' | 'upload' | 'review'>('dashboard');
+  const [currentView, setCurrentView] = useState<'dashboard' | 'create-exam' | 'upload' | 'review' | 'stats'>('dashboard');
   const [selectedExamId, setSelectedExamId] = useState<number | undefined>(undefined);
   const [selectedSubmissionId, setSelectedSubmissionId] = useState<number | undefined>(undefined);
 
@@ -42,6 +43,9 @@ export function App() {
     } else if (view === 'upload') {
       setSelectedExamId(id);
       setCurrentView('upload');
+    } else if (view === 'stats') {
+      setSelectedExamId(id);
+      setCurrentView('stats');
     } else if (view === 'review') {
       setSelectedSubmissionId(id);
       setCurrentView('review');
@@ -143,6 +147,10 @@ export function App() {
                 }}
                 onCancel={() => handleNavigate('dashboard')}
               />
+            )}
+
+            {currentView === 'stats' && selectedExamId && (
+              <ExamStats examId={selectedExamId} onBack={() => handleNavigate('dashboard')} />
             )}
 
             {currentView === 'review' && selectedSubmissionId && (

@@ -149,3 +149,29 @@ export interface DashboardStats {
     created_at: string;
   }[];
 }
+
+export interface QuestionStat {
+  question_id: number;
+  label: string;
+  max_marks: number;
+  average: number;
+  average_pct: number;
+  full_marks_count: number;
+  zero_count: number;
+}
+
+export interface ExamStatistics {
+  exam_id: number;
+  title: string;
+  submissions: number;
+  max_total: number;
+  mean: number;
+  median: number;
+  min: number;
+  max: number;
+  pass_rate_pct: number;
+  needs_review: number;
+  distribution: { range: string; count: number }[];
+  per_question: QuestionStat[];
+  hardest_question: QuestionStat | null;
+}
