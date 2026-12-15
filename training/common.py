@@ -44,7 +44,10 @@ def normalize_arabic(text: str) -> str:
 def _pick_columns(ds):
     feats = ds.features
     img_col = next(k for k, v in feats.items() if type(v).__name__ == "Image")
-    txt_col = next(k for k, v in feats.items() if k != img_col and getattr(v, "dtype", "") == "string")
+    names = [k for k in feats if k != img_col]
+    preferred = [k for k in ("text", "transcription", "label", "ground_truth") if k in names]
+    stringy = [k for k in names if "string" in str(getattr(feats[k], "dtype", ""))]
+    txt_col = (preferred or stringy or names)[0]
     return img_col, txt_col
 
 
