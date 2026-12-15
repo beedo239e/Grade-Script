@@ -90,6 +90,8 @@ def main():
     ap.add_argument("--out", default="../models/trocr-khatt")
     ap.add_argument("--val_limit", type=int, default=400)
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--train_encoder_layers", type=int, default=-1,
+                    help="-1 = auto (all on GPUs >= 12 GB, last 2 on smaller GPUs); 0 = freeze encoder")
     args = ap.parse_args()
 
     torch.manual_seed(0); random.seed(0); np.random.seed(0)
@@ -105,8 +107,24 @@ def main():
     model.config.pad_token_id = tok.pad_token_id
     model.config.eos_token_id = tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id
     model.gradient_checkpointing_enable()
+
+    # A 6 GB laptop GPU cannot hold gradients for the whole ~540M-parameter model:
+    # freeze the ViT encoder except its last few layers and train the decoder.
+    n_enc = args.train_encoder_layers
+    if n_enc < 0:
+        vram = torch.cuda.get_device_properties(0).total_memory / 2**30 if device.type == "cuda" else 0
+        n_enc = 10**6 if vram >= 12 else 2
+    enc_layers = model.encoder.encoder.layer
+    if n_enc < len(enc_layers):
+        for p in model.encoder.parameters():
+            p.requires_grad = False
+        for layer in enc_layers[len(enc_layers) - n_enc:] if n_enc > 0 else []:
+            for p in layer.parameters():
+                p.requires_grad = True
     model.to(device)
-    print(f"params: {sum(p.numel() for p in model.parameters())/1e6:.0f}M  dtype {dtype}", flush=True)
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"params: {sum(p.numel() for p in model.parameters())/1e6:.0f}M  trainable {trainable/1e6:.0f}M  "
+          f"encoder layers trained: {min(n_enc, len(enc_layers))}/{len(enc_layers)}  dtype {dtype}", flush=True)
 
     data = load_khatt()
     print({k: len(v) for k, v in data.items()}, flush=True)
@@ -120,7 +138,7 @@ def main():
     z_cer, z_wer, _ = evaluate(model, proc, va_dl, device, dtype, limit=args.val_limit)
     print(f"zero-shot val CER {z_cer:.4f} WER {z_wer:.4f}", flush=True)
 
-    opt = Adafactor(model.parameters(), lr=args.lr, scale_parameter=False, relative_step=False, warmup_init=False)
+    opt = Adafactor([p for p in model.parameters() if p.requires_grad], lr=args.lr, scale_parameter=False, relative_step=False, warmup_init=False)
     steps = args.epochs * len(tr_dl) // args.accum
     sched = get_cosine_schedule_with_warmup(opt, int(0.05 * steps), steps)
 
