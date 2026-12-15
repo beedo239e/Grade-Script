@@ -208,6 +208,9 @@ def main():
         if out_of_time:
             break
 
+    del opt, sched, model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()  # free the training copy before loading the saved one
     model = VisionEncoderDecoderModel.from_pretrained(out).to(device)
     t_cer, t_wer, pairs = evaluate(model, proc, te_dl, device, dtype, beams=args.test_beams)
     res = {"model": f"TrOCR fine-tuned from {args.base}", "zero_shot_val_cer": z_cer, "zero_shot_val_wer": z_wer,
