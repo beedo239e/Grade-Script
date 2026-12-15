@@ -1,8 +1,20 @@
+import os
 import re
-import string
 import json
 from typing import List, Dict, Any, Tuple
 import logging
+
+from app.services.text.arabic import (
+    ARABIC_MCQ_LETTERS,
+    contains_concept,
+    content_words,
+    normalize_mixed,
+)
+
+# Multilingual model: understands Arabic and English (and mixed answers).
+DEFAULT_EMBEDDER = os.environ.get(
+    "GRADESCRIPT_EMBEDDER", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+)
 
 logger = logging.getLogger(__name__)
 
@@ -14,11 +26,14 @@ class GradingEngine:
             cls._instance = super(GradingEngine, cls).__new__(cls)
             cls._instance.embedder = None
             cls._instance._embedder_loaded = False
+            cls._instance._embedder_attempted = False
+            cls._instance.embedder_error = ""
         return cls._instance
 
-    def load_embedder(self, model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
+    def load_embedder(self, model_name: str = DEFAULT_EMBEDDER):
         if self._embedder_loaded:
             return
+        self._embedder_attempted = True
         try:
             from sentence_transformers import SentenceTransformer
             logger.info(f"Loading SentenceTransformer '{model_name}'...")
@@ -27,17 +42,17 @@ class GradingEngine:
             logger.info("SentenceTransformer loaded successfully.")
         except Exception as e:
             logger.warning(f"Could not load SentenceTransformer: {e}. Fallback grading active.")
+            self.embedder_error = str(e)[:300]
             self._embedder_loaded = False
 
+    def ensure_embedder(self):
+        """Lazy-load the semantic model once (the original app never loaded it outside tests)."""
+        if not self._embedder_loaded and not self._embedder_attempted:
+            self.load_embedder()
+
     def normalize_text(self, text: str) -> str:
-        if not text:
-            return ""
-        text = text.lower()
-        # Remove punctuation
-        text = text.translate(str.maketrans("", "", string.punctuation))
-        # Collapse whitespace
-        text = re.sub(r"\s+", " ", text).strip()
-        return text
+        """Arabic + English normalization (tashkeel, alef/ta-marbuta/ya forms, punctuation)."""
+        return normalize_mixed(text or "")
 
     def compute_semantic_similarity(self, text1: str, text2: str) -> float:
         """
@@ -48,6 +63,7 @@ class GradingEngine:
         if not norm1 or not norm2:
             return 0.0
 
+        self.ensure_embedder()
         if self._embedder_loaded and self.embedder is not None:
             try:
                 from sentence_transformers import util
@@ -73,27 +89,22 @@ class GradingEngine:
         """
         normalized_student = self.normalize_text(student_text)
         
-        # Parse essential keywords
+        # Parse essential keywords (comma, semicolon or Arabic comma separated)
         keywords: List[str] = []
         if essential_keywords_str:
-            for kw in essential_keywords_str.replace(";", ",").split(","):
-                clean = kw.strip().lower()
+            for kw in re.split(r"[,;،؛]", essential_keywords_str):
+                clean = normalize_mixed(kw)
                 if clean:
                     keywords.append(clean)
 
         # If no explicit keywords given, extract key content words from reference answer
         if not keywords and reference_text:
-            ref_words = self.normalize_text(reference_text).split()
-            # Filter stop words
-            stopwords = {"the", "is", "at", "which", "on", "a", "an", "and", "or", "to", "in", "for", "with", "as", "by", "that", "it", "of"}
-            keywords = list(dict.fromkeys([w for w in ref_words if len(w) > 3 and w not in stopwords]))[:6]
+            keywords = content_words(reference_text, limit=6)
 
         matched = []
         missing = []
-
         for kw in keywords:
-            # Check for substring match or word match
-            if kw in normalized_student:
+            if contains_concept(normalized_student, kw):
                 matched.append(kw)
             else:
                 missing.append(kw)
@@ -121,8 +132,12 @@ class GradingEngine:
         6. Rubric-based partial-credit allocation if structured criteria configured
         7. Optional negative marking penalty for incorrect/unanswered questions
         """
+        student_text = self._latinize_mcq(student_text or "", question_type)
+        reference_text = self._latinize_mcq(reference_text or "", question_type)
         raw_lower = (student_text or "").lower()
         norm_student = self.normalize_text(student_text)
+        self.ensure_embedder()
+        semantic_ok = self._embedder_loaded
 
         # Check if question is an MCQ
         is_mcq = (question_type.lower() == "mcq") or bool(
@@ -281,9 +296,9 @@ class GradingEngine:
                 # Check semantic alignment of student text with this specific criterion
                 c_sim = self.compute_semantic_similarity(student_text, c_text)
                 
-                # Also check keyword presence in student text
-                c_words = [w for w in self.normalize_text(c_text).split() if len(w) > 3]
-                c_word_hits = sum(1 for w in c_words if w in norm_student)
+                # Also check keyword presence in student text (Arabic prefix-tolerant)
+                c_words = content_words(c_text)
+                c_word_hits = sum(1 for w in c_words if contains_concept(norm_student, w))
                 c_word_ratio = (c_word_hits / len(c_words)) if c_words else 0.5
 
                 c_score_ratio = (0.6 * c_sim) + (0.4 * c_word_ratio)
@@ -338,6 +353,12 @@ class GradingEngine:
             reasons.append("Answer contains lengthy explanation with low keyword match; requires teacher check.")
             review_needed = True
 
+        if not semantic_ok:
+            reasons.append(
+                "Semantic model unavailable - score is based on word overlap only; please review."
+            )
+            review_needed = True
+
         rationale = " ".join(reasons)
 
         return {
@@ -348,7 +369,17 @@ class GradingEngine:
             "rationale": rationale,
             "feedback": rationale,
             "review_needed": review_needed,
-            "rubric_scores": rubric_scores
+            "rubric_scores": rubric_scores,
+            "semantic_model": "embedding" if semantic_ok else "word_overlap_fallback"
         }
+
+    @staticmethod
+    def _latinize_mcq(text: str, question_type: str) -> str:
+        """Map an Arabic option letter answer (أ / (ب) / ج-) to A/B/C so MCQ grading works."""
+        t = (text or "").strip()
+        core = re.sub(r"^[\(\[]|[\)\]\.\-:]$", "", t).strip()
+        if core in ARABIC_MCQ_LETTERS and (question_type.lower() == "mcq" or len(t) <= 4):
+            return ARABIC_MCQ_LETTERS[core]
+        return text
 
 grading_engine = GradingEngine()

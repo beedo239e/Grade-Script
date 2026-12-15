@@ -19,3 +19,10 @@ venv/
 # Frontend dependencies
 node_modules/
 dist/
+__pycache__/
+*.pyc
+backend/gradescript.db
+backend/uploads/
+models/
+hf_cache/
+.venv/

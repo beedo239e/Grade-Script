@@ -19,7 +19,7 @@ from app.schemas.schemas import (
 from app.services.preprocessing.image_processor import (
     render_pdf_to_images, preprocess_image, crop_image_region, auto_segment_answer_blocks
 )
-from app.services.handwriting.ocr_engine import handwriting_service
+from app.services.handwriting.ocr_engine import handwriting_service, LOW_CONFIDENCE
 from app.services.grading.engine import grading_engine
 from app.services.reporting.pdf_generator import generate_pdf_report
 from app.services.answer_key.parser import AnswerKeyParser
@@ -301,7 +301,8 @@ async def upload_submission(
             crop_image_region(prep_path, crop_path, bbox)
 
             # Recognize handwriting with TrOCR
-            text = handwriting_service.recognize_crop(crop_path)
+            ocr = handwriting_service.recognize_crop_detailed(crop_path)
+            text = ocr["text"]
 
             region = AnswerRegion(
                 page_id=page_record.id,
@@ -309,7 +310,7 @@ async def upload_submission(
                 bbox=json.dumps(bbox),
                 recognized_text=text,
                 edited_text=text,
-                confidence=0.85 if text else 0.0
+                confidence=ocr["confidence"]  # real model confidence (was hard-coded 0.85)
             )
             db.add(region)
             db.commit()
@@ -365,8 +366,11 @@ async def upload_submission(
                     suggested_marks=eval_res["suggested_marks"],
                     approved_marks=eval_res["suggested_marks"],
                     max_marks=assigned_q.max_marks,
-                    rationale=eval_res["rationale"],
-                    review_needed=eval_res["review_needed"] or reg.is_ambiguous,
+                    rationale=eval_res["rationale"] + (
+                        f" Handwriting was hard to read (OCR confidence {reg.confidence:.0%}); please check the transcription."
+                        if (reg.confidence or 0.0) < LOW_CONFIDENCE else ""),
+                    review_needed=eval_res["review_needed"] or reg.is_ambiguous
+                    or (reg.confidence or 0.0) < LOW_CONFIDENCE,
                     rubric_scores=json.dumps(eval_res.get("rubric_scores", []))
                 )
                 db.add(eval_item)
