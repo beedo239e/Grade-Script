@@ -296,6 +296,26 @@ class AnswerKeyParser:
             method="csv"
         )
 
+    _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+    _AR_RULES = [
+        (re.compile(r"^(?:السؤال|سؤال|س)\s*([0-9]+[a-zA-Z]?)\s*[:\.\-\)]?\s*"), r"Q\1. "),
+        (re.compile(r"^(?:الإجابة النموذجية|الاجابة النموذجية|الإجابة|الاجابة|إجابة|اجابة|الجواب|ج)\s*[:\-]\s*"), "Answer: "),
+        (re.compile(r"^(?:الكلمات المفتاحية|كلمات مفتاحية|المفاهيم الأساسية|المفاهيم الاساسية)\s*[:\-]\s*"), "Keywords: "),
+        (re.compile(r"^(?:معايير التصحيح|المعايير|التقييم|توزيع الدرجات)\s*[:\-]\s*"), "Rubric: "),
+        (re.compile(r"\[(?:الدرجة العظمى|الدرجة|الدرجات|درجة)\s*[:=]?\s*(\d+(?:\.\d+)?)\]"), r"[Max Marks: \1]"),
+        (re.compile(r"\((\d+(?:\.\d+)?)\s*(?:درجات|درجة)\)"), r"(\1 marks)"),
+    ]
+
+    @classmethod
+    def _arabic_labels_to_english(cls, line: str) -> str:
+        """س1 / الإجابة: / الكلمات المفتاحية: / [الدرجة: 5] -> Q1 / Answer: / Keywords: / [Max Marks: 5]"""
+        if not line or not any("\u0600" <= ch <= "\u06FF" for ch in line):
+            return line
+        line = line.translate(cls._AR_DIGITS)
+        for pat, rep in cls._AR_RULES:
+            line = pat.sub(rep, line)
+        return line
+
     @classmethod
     def parse_raw_text(cls, text: str) -> AnswerKeyParseResponse:
         """
@@ -309,8 +329,8 @@ class AnswerKeyParser:
         if cls.is_csv_format(text):
             return cls.parse_csv_text(text)
 
-        # Parse structured text (Format A)
-        lines = [line.strip() for line in text.splitlines()]
+        # Parse structured text (Format A); Arabic labels are mapped to the English ones first
+        lines = [cls._arabic_labels_to_english(line.strip()) for line in text.splitlines()]
 
         # Regex to detect question headers at line start:
         # e.g., "Q1.", "Q1:", "Question 1:", "1.", "1(a).", "1(a)", "Q2(b):", "Part A: Q1"
