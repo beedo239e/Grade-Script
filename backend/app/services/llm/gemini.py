@@ -3,8 +3,12 @@
 Turned on only when GEMINI_API_KEY is set and GRADESCRIPT_OCR_ENGINE / GRADESCRIPT_GRADER is "gemini".
 Every result it produces is labelled with engine "gemini" so the teacher can see what produced it.
 
-  GEMINI_API_KEY   your Google AI Studio key
+  GEMINI_KEY_FILE  text file with up to N keys, one per line (blank lines and # comments ignored)
+  GEMINI_API_KEY   a single key (or several separated by commas)
   GEMINI_MODEL     default gemini-3.8-flash
+
+When a key hits its quota / rate limit (429), is rejected (400/401/403) or the call fails,
+the next key is used immediately; a failed key is rested for GEMINI_KEY_COOLDOWN seconds (default 600).
 """
 from __future__ import annotations
 
@@ -15,14 +19,37 @@ import os
 import re
 from typing import Any, Dict, Optional
 
+import threading
+import time
+
 import httpx
 
 logger = logging.getLogger(__name__)
 _URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 
+_lock = threading.Lock()
+_state = {"i": 0, "resting": {}}  # key index -> time it may be used again
+
+
+def _keys() -> list:
+    keys = []
+    path = os.environ.get("GEMINI_KEY_FILE")
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8-sig") as f:
+            keys += [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+    keys += [k.strip() for k in os.environ.get("GEMINI_API_KEY", "").split(",") if k.strip()]
+    return list(dict.fromkeys(keys))
+
+
 def enabled() -> bool:
-    return bool(os.environ.get("GEMINI_API_KEY"))
+    return bool(_keys())
+
+
+def key_status() -> dict:
+    keys, now = _keys(), time.time()
+    return {"keys": len(keys), "active_key": _state["i"] % len(keys) + 1 if keys else None,
+            "resting": sorted(i + 1 for i, t in _state["resting"].items() if t > now)}
 
 
 def model_name() -> str:
@@ -33,9 +60,33 @@ def _call(parts, json_mode: bool = False, timeout: float = 90.0) -> str:
     body: Dict[str, Any] = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0}}
     if json_mode:
         body["generationConfig"]["responseMimeType"] = "application/json"
-    r = httpx.post(_URL.format(model=model_name()), json=body, timeout=timeout,
-                   headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]})
-    r.raise_for_status()
+    keys = _keys()
+    if not keys:
+        raise RuntimeError("no Gemini API key configured")
+    cooldown = float(os.environ.get("GEMINI_KEY_COOLDOWN", "600"))
+    last_err = None
+    for _ in range(len(keys)):
+        with _lock:
+            now = time.time()
+            # first key that is not resting, starting from the current one
+            order = [(_state["i"] + k) % len(keys) for k in range(len(keys))]
+            idx = next((j for j in order if _state["resting"].get(j, 0) <= now), order[0])
+            _state["i"] = idx
+        try:
+            r = httpx.post(_URL.format(model=model_name()), json=body, timeout=timeout,
+                           headers={"x-goog-api-key": keys[idx]})
+            if r.status_code in (400, 401, 403, 429) or r.status_code >= 500:
+                raise httpx.HTTPStatusError(f"key #{idx + 1}: HTTP {r.status_code}", request=r.request, response=r)
+            r.raise_for_status()
+            break
+        except Exception as e:  # quota, bad key, network: rest this key and move to the next one
+            last_err = e
+            logger.warning(f"Gemini key #{idx + 1} failed ({str(e)[:120]}); switching to the next key")
+            with _lock:
+                _state["resting"][idx] = time.time() + cooldown
+                _state["i"] = (idx + 1) % len(keys)
+    else:
+        raise RuntimeError(f"all {len(keys)} Gemini keys failed: {last_err}")
     cand = (r.json().get("candidates") or [{}])[0]
     return "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", [])).strip()
 

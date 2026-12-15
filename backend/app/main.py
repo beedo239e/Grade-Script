@@ -59,6 +59,7 @@ def health_check():
         "ocr_errors": handwriting_service.errors,
         "ocr_engine": os.environ.get("GRADESCRIPT_OCR_ENGINE", "local"),
         "grader": os.environ.get("GRADESCRIPT_GRADER", "local"),
+        "gemini": __import__("app.services.llm.gemini", fromlist=["key_status"]).key_status(),
     }
 
 
