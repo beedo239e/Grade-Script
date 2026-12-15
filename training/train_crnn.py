@@ -94,7 +94,7 @@ class BucketSampler(Sampler):
 
 def collate(batch):
     w = max(g.shape[1] for g, _, _ in batch)
-    w = int(math.ceil(w / 4) * 4)
+    w = int(math.ceil(w / 128) * 128)  # few distinct shapes -> no VRAM fragmentation
     x = np.full((len(batch), 1, H, w), 255, np.uint8)
     for i, (g, _, _) in enumerate(batch):
         x[i, 0, :, : g.shape[1]] = g
@@ -144,6 +144,8 @@ def main():
     torch.manual_seed(0); random.seed(0); np.random.seed(0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(0.85)  # stay inside dedicated VRAM on Windows
 
     t0 = time.time()
     data = load_khatt()
@@ -187,8 +189,11 @@ def main():
             scaler.step(opt); scaler.update(); sched.step()
             tl += loss.item() * x.size(0); n += x.size(0)
         v_cer, v_wer, _ = evaluate(model, va_dl, itos, device)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()  # hand cached blocks back so Windows never spills into shared memory
         history.append({"epoch": ep, "loss": tl / n, "val_cer": v_cer, "val_wer": v_wer})
-        print(f"ep {ep:3d} loss {tl/n:.3f} val CER {v_cer:.4f} WER {v_wer:.4f} ({time.time()-t1:.0f}s)", flush=True)
+        mem = torch.cuda.max_memory_reserved() / 2**30 if device.type == "cuda" else 0
+        print(f"ep {ep:3d} loss {tl/n:.3f} val CER {v_cer:.4f} WER {v_wer:.4f} ({time.time()-t1:.0f}s, peak VRAM {mem:.2f} GB)", flush=True)
         if v_cer < best:
             best, bad = v_cer, 0
             torch.save({"model": model.state_dict(), "vocab": itos, "height": H}, out / "best.pt")

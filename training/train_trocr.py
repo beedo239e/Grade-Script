@@ -95,8 +95,8 @@ def fetch_with_retry(repo_id: str, attempts: int = 8) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=8)
-    ap.add_argument("--batch", type=int, default=4)
-    ap.add_argument("--accum", type=int, default=4)
+    ap.add_argument("--batch", type=int, default=2)
+    ap.add_argument("--accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=4e-5)
     ap.add_argument("--base", default=BASE)
     ap.add_argument("--out", default="../models/trocr-khatt")
@@ -110,6 +110,9 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float16
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    if device.type == "cuda":
+        # Never let Windows spill CUDA memory into (slow) shared system RAM: fail loudly instead.
+        torch.cuda.set_per_process_memory_fraction(0.85)
 
     base_path = fetch_with_retry(args.base)
     proc = TrOCRProcessor.from_pretrained(base_path)
@@ -166,11 +169,16 @@ def main():
             if step % args.accum == 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
-            if step % 500 == 0:
-                print(f"  ep {ep} step {step}/{len(tr_dl)} loss {tl/n:.3f}", flush=True)
+            if step % 500 == 0 or (ep == 1 and step == 20):
+                mem = torch.cuda.memory_reserved() / 2**30 if device.type == "cuda" else 0
+                print(f"  ep {ep} step {step}/{len(tr_dl)} loss {tl/n:.3f} VRAM {mem:.2f} GB "
+                      f"({(time.time()-t1)/step:.2f}s/step)", flush=True)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         v_cer, v_wer, _ = evaluate(model, proc, va_dl, device, dtype, limit=args.val_limit)
         history.append({"epoch": ep, "loss": tl / n, "val_cer": v_cer, "val_wer": v_wer})
-        print(f"ep {ep} loss {tl/n:.3f} val CER {v_cer:.4f} WER {v_wer:.4f} ({time.time()-t1:.0f}s)", flush=True)
+        mem = torch.cuda.max_memory_reserved() / 2**30 if device.type == "cuda" else 0
+        print(f"ep {ep} loss {tl/n:.3f} val CER {v_cer:.4f} WER {v_wer:.4f} ({time.time()-t1:.0f}s, peak VRAM {mem:.2f} GB)", flush=True)
         if v_cer < best:
             best = v_cer
             model.save_pretrained(out); proc.save_pretrained(out)
