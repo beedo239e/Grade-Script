@@ -31,6 +31,7 @@ class TrOCRLines(Dataset):
         self.imgs = [preprocess_line(im, 96, 2000) for im, _ in items]
         self.texts = [t for _, t in items]
         self.p, self.train, self.max_len = processor, train, max_len
+        self.start_id = None
 
     def __len__(self):
         return len(self.imgs)
@@ -43,6 +44,8 @@ class TrOCRLines(Dataset):
         pix = self.p(images=rgb, return_tensors="pt").pixel_values[0]
         ids = self.p.tokenizer(self.texts[i], max_length=self.max_len, truncation=True,
                                padding="max_length").input_ids
+        if self.start_id is not None and ids and ids[0] == self.start_id:
+            ids = ids[1:] + [self.p.tokenizer.pad_token_id]
         ids = [t if t != self.p.tokenizer.pad_token_id else -100 for t in ids]
         return pix, torch.tensor(ids), self.texts[i]
 
@@ -57,7 +60,9 @@ def evaluate(model, proc, loader, device, dtype, beams=1, limit=None):
     refs, hyps = [], []
     for pix, _, texts in loader:
         with torch.autocast(device_type="cuda", dtype=dtype, enabled=device.type == "cuda"):
-            out = model.generate(pix.to(device), max_new_tokens=128, num_beams=beams)
+            out = model.generate(pix.to(device), max_new_tokens=128, num_beams=beams,
+                                 decoder_start_token_id=model.config.decoder_start_token_id,
+                                 eos_token_id=model.config.eos_token_id, pad_token_id=model.config.pad_token_id)
         hyps += [h.strip() for h in proc.batch_decode(out, skip_special_tokens=True)]
         refs += texts
         if limit and len(refs) >= limit:
@@ -123,6 +128,12 @@ def main():
     model.config.decoder_start_token_id = model.config.decoder_start_token_id or tok.cls_token_id or tok.bos_token_id
     model.config.pad_token_id = tok.pad_token_id
     model.config.eos_token_id = tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id
+    gc = model.generation_config
+    gc.decoder_start_token_id = model.config.decoder_start_token_id
+    gc.eos_token_id = model.config.eos_token_id
+    gc.pad_token_id = model.config.pad_token_id
+    gc.max_new_tokens = 128
+    print(f"special tokens: start={gc.decoder_start_token_id} eos={gc.eos_token_id} pad={gc.pad_token_id}", flush=True)
     model.gradient_checkpointing_enable()
 
     # A 6 GB laptop GPU cannot hold gradients for the whole ~540M-parameter model:
@@ -148,6 +159,9 @@ def main():
     tr = TrOCRLines(data["train"], proc, True)
     va = TrOCRLines(data["validation"], proc, False)
     te = TrOCRLines(data["test"], proc, False)
+    for ds_ in (tr, va, te):
+        ds_.start_id = model.config.decoder_start_token_id
+    print("label example:", tr[0][1][:12].tolist(), flush=True)
     tr_dl = DataLoader(tr, args.batch, shuffle=True, collate_fn=collate, num_workers=args.workers, pin_memory=True)
     va_dl = DataLoader(va, 8, collate_fn=collate, num_workers=args.workers)
     te_dl = DataLoader(te, 8, collate_fn=collate, num_workers=args.workers)
@@ -186,10 +200,10 @@ def main():
         history.append({"epoch": ep, "loss": tl / n, "val_cer": v_cer, "val_wer": v_wer})
         mem = torch.cuda.max_memory_reserved() / 2**30 if device.type == "cuda" else 0
         print(f"ep {ep} loss {tl/n:.3f} val CER {v_cer:.4f} WER {v_wer:.4f} ({time.time()-t1:.0f}s, peak VRAM {mem:.2f} GB)", flush=True)
-        if v_cer < best:
-            best = v_cer
+        if v_cer <= best or ep == args.epochs or out_of_time:
+            best = min(best, v_cer)
             model.save_pretrained(out); proc.save_pretrained(out)
-            print("  saved best", flush=True)
+            print("  saved model", flush=True)
         (out / "history.json").write_text(json.dumps(history, indent=1), encoding="utf-8")
         if out_of_time:
             break
