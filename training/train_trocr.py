@@ -65,6 +65,18 @@ def evaluate(model, proc, loader, device, dtype, beams=1, limit=None):
     return cer(refs, hyps), wer(refs, hyps), list(zip(refs, hyps))
 
 
+def _encoder_layers(encoder):
+    """The ViT block list (its attribute path differs between transformers versions)."""
+    best = None
+    for name, mod in encoder.named_modules():
+        if isinstance(mod, torch.nn.ModuleList) and name.split(".")[-1] in ("layer", "layers", "blocks"):
+            if best is None or len(mod) > len(best):
+                best = mod
+    if best is None:
+        raise RuntimeError("could not find the encoder layers")
+    return best
+
+
 def fetch_with_retry(repo_id: str, attempts: int = 8) -> str:
     """Download (and resume) a Hub model, retrying on flaky connections. Returns a local path."""
     from pathlib import Path as _P
@@ -114,7 +126,7 @@ def main():
     if n_enc < 0:
         vram = torch.cuda.get_device_properties(0).total_memory / 2**30 if device.type == "cuda" else 0
         n_enc = 10**6 if vram >= 12 else 2
-    enc_layers = model.encoder.encoder.layer
+    enc_layers = _encoder_layers(model.encoder)
     if n_enc < len(enc_layers):
         for p in model.encoder.parameters():
             p.requires_grad = False
