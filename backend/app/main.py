@@ -47,5 +47,14 @@ def health_check():
         "status": "healthy",
         "ocr_device": handwriting_service.device,
         "ocr_loaded": handwriting_service._loaded,
-        "grading_loaded": grading_engine._embedder_loaded
+        "grading_loaded": grading_engine._embedder_loaded,
+        "ocr_mode": handwriting_service.mode,
+        "ocr_engines": list(handwriting_service.engines.keys()),
+        "ocr_errors": handwriting_service.errors,
     }
+
+
+# Serve the built React app from the same server (one command to run the whole demo).
+FRONTEND_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist"))
+if os.path.isdir(FRONTEND_DIST):
+    app.mount("/", StaticFiles(directory=FRONTEND_DIST, html=True), name="frontend")
