@@ -145,7 +145,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     if device.type == "cuda":
-        torch.cuda.set_per_process_memory_fraction(0.85)  # stay inside dedicated VRAM on Windows
+        torch.cuda.set_per_process_memory_fraction(0.7)  # CRNN needs far less; leave room for the desktop
 
     t0 = time.time()
     data = load_khatt()
