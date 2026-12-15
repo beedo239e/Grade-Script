@@ -1,5 +1,11 @@
 import os
+import mimetypes
 from fastapi import FastAPI
+
+# Windows registries often map .js to text/plain, which browsers refuse for module scripts.
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("image/svg+xml", ".svg")
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
