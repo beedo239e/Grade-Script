@@ -65,6 +65,21 @@ def evaluate(model, proc, loader, device, dtype, beams=1, limit=None):
     return cer(refs, hyps), wer(refs, hyps), list(zip(refs, hyps))
 
 
+def fetch_with_retry(repo_id: str, attempts: int = 8) -> str:
+    """Download (and resume) a Hub model, retrying on flaky connections. Returns a local path."""
+    from pathlib import Path as _P
+    if _P(repo_id).exists():
+        return repo_id
+    from huggingface_hub import snapshot_download
+    for i in range(1, attempts + 1):
+        try:
+            return snapshot_download(repo_id)
+        except Exception as e:  # network drop: wait and resume
+            print(f"download attempt {i} failed: {str(e)[:150]}", flush=True)
+            time.sleep(min(120, 15 * i))
+    raise RuntimeError(f"could not download {repo_id}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=8)
@@ -82,8 +97,9 @@ def main():
     dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float16
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
 
-    proc = TrOCRProcessor.from_pretrained(args.base)
-    model = VisionEncoderDecoderModel.from_pretrained(args.base)
+    base_path = fetch_with_retry(args.base)
+    proc = TrOCRProcessor.from_pretrained(base_path)
+    model = VisionEncoderDecoderModel.from_pretrained(base_path)
     tok = proc.tokenizer
     model.config.decoder_start_token_id = model.config.decoder_start_token_id or tok.cls_token_id or tok.bos_token_id
     model.config.pad_token_id = tok.pad_token_id
