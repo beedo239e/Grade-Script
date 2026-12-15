@@ -1,0 +1,144 @@
+"""Model B: fine-tune an Arabic TrOCR (ViT encoder + Transformer decoder) on KHATT.
+
+    python train_trocr.py --epochs 8 --out ../models/trocr-khatt
+
+Fits a 6 GB laptop GPU: Adafactor optimizer (tiny optimizer state), bf16/fp16 autocast,
+gradient checkpointing, batch 4 x 4 accumulation.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+from transformers.optimization import Adafactor, get_cosine_schedule_with_warmup
+
+from common import augment_line, cer, load_khatt, preprocess_line, wer
+
+BASE = "RayR1/trocr-base-arabic-handwritten"
+
+
+class TrOCRLines(Dataset):
+    def __init__(self, items, processor, train: bool, max_len: int = 128):
+        self.imgs = [preprocess_line(im, 96, 2000) for im, _ in items]
+        self.texts = [t for _, t in items]
+        self.p, self.train, self.max_len = processor, train, max_len
+
+    def __len__(self):
+        return len(self.imgs)
+
+    def __getitem__(self, i):
+        g = self.imgs[i]
+        if self.train:
+            g = augment_line(g, random.Random())
+        rgb = Image.fromarray(cv2.cvtColor(g, cv2.COLOR_GRAY2RGB))
+        pix = self.p(images=rgb, return_tensors="pt").pixel_values[0]
+        ids = self.p.tokenizer(self.texts[i], max_length=self.max_len, truncation=True,
+                               padding="max_length").input_ids
+        ids = [t if t != self.p.tokenizer.pad_token_id else -100 for t in ids]
+        return pix, torch.tensor(ids), self.texts[i]
+
+
+def collate(b):
+    return torch.stack([x[0] for x in b]), torch.stack([x[1] for x in b]), [x[2] for x in b]
+
+
+@torch.no_grad()
+def evaluate(model, proc, loader, device, dtype, beams=1, limit=None):
+    model.eval()
+    refs, hyps = [], []
+    for pix, _, texts in loader:
+        with torch.autocast(device_type="cuda", dtype=dtype, enabled=device.type == "cuda"):
+            out = model.generate(pix.to(device), max_new_tokens=128, num_beams=beams)
+        hyps += [h.strip() for h in proc.batch_decode(out, skip_special_tokens=True)]
+        refs += texts
+        if limit and len(refs) >= limit:
+            break
+    return cer(refs, hyps), wer(refs, hyps), list(zip(refs, hyps))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--batch", type=int, default=4)
+    ap.add_argument("--accum", type=int, default=4)
+    ap.add_argument("--lr", type=float, default=4e-5)
+    ap.add_argument("--base", default=BASE)
+    ap.add_argument("--out", default="../models/trocr-khatt")
+    ap.add_argument("--val_limit", type=int, default=400)
+    ap.add_argument("--workers", type=int, default=2)
+    args = ap.parse_args()
+
+    torch.manual_seed(0); random.seed(0); np.random.seed(0)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float16
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+
+    proc = TrOCRProcessor.from_pretrained(args.base)
+    model = VisionEncoderDecoderModel.from_pretrained(args.base)
+    tok = proc.tokenizer
+    model.config.decoder_start_token_id = model.config.decoder_start_token_id or tok.cls_token_id or tok.bos_token_id
+    model.config.pad_token_id = tok.pad_token_id
+    model.config.eos_token_id = tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id
+    model.gradient_checkpointing_enable()
+    model.to(device)
+    print(f"params: {sum(p.numel() for p in model.parameters())/1e6:.0f}M  dtype {dtype}", flush=True)
+
+    data = load_khatt()
+    print({k: len(v) for k, v in data.items()}, flush=True)
+    tr = TrOCRLines(data["train"], proc, True)
+    va = TrOCRLines(data["validation"], proc, False)
+    te = TrOCRLines(data["test"], proc, False)
+    tr_dl = DataLoader(tr, args.batch, shuffle=True, collate_fn=collate, num_workers=args.workers, pin_memory=True)
+    va_dl = DataLoader(va, 8, collate_fn=collate, num_workers=args.workers)
+    te_dl = DataLoader(te, 8, collate_fn=collate, num_workers=args.workers)
+
+    z_cer, z_wer, _ = evaluate(model, proc, va_dl, device, dtype, limit=args.val_limit)
+    print(f"zero-shot val CER {z_cer:.4f} WER {z_wer:.4f}", flush=True)
+
+    opt = Adafactor(model.parameters(), lr=args.lr, scale_parameter=False, relative_step=False, warmup_init=False)
+    steps = args.epochs * len(tr_dl) // args.accum
+    sched = get_cosine_schedule_with_warmup(opt, int(0.05 * steps), steps)
+
+    best, history = z_cer, [{"epoch": 0, "val_cer": z_cer, "val_wer": z_wer}]
+    model.save_pretrained(out); proc.save_pretrained(out)
+    for ep in range(1, args.epochs + 1):
+        model.train(); t1, tl, n = time.time(), 0.0, 0
+        for step, (pix, labels, _) in enumerate(tr_dl, 1):
+            with torch.autocast(device_type="cuda", dtype=dtype, enabled=device.type == "cuda"):
+                loss = model(pixel_values=pix.to(device), labels=labels.to(device)).loss / args.accum
+            loss.backward()
+            tl += loss.item() * args.accum; n += 1
+            if step % args.accum == 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
+            if step % 500 == 0:
+                print(f"  ep {ep} step {step}/{len(tr_dl)} loss {tl/n:.3f}", flush=True)
+        v_cer, v_wer, _ = evaluate(model, proc, va_dl, device, dtype, limit=args.val_limit)
+        history.append({"epoch": ep, "loss": tl / n, "val_cer": v_cer, "val_wer": v_wer})
+        print(f"ep {ep} loss {tl/n:.3f} val CER {v_cer:.4f} WER {v_wer:.4f} ({time.time()-t1:.0f}s)", flush=True)
+        if v_cer < best:
+            best = v_cer
+            model.save_pretrained(out); proc.save_pretrained(out)
+            print("  saved best", flush=True)
+        (out / "history.json").write_text(json.dumps(history, indent=1), encoding="utf-8")
+
+    model = VisionEncoderDecoderModel.from_pretrained(out).to(device)
+    t_cer, t_wer, pairs = evaluate(model, proc, te_dl, device, dtype, beams=4)
+    res = {"model": f"TrOCR fine-tuned from {args.base}", "zero_shot_val_cer": z_cer, "best_val_cer": best,
+           "test_cer": t_cer, "test_wer": t_wer}
+    print("TEST", res, flush=True)
+    (out / "results.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+    (out / "test_samples.txt").write_text("\n".join(f"REF: {r}\nHYP: {h}\n" for r, h in pairs[:40]), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
